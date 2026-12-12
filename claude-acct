@@ -117,6 +117,9 @@ echo "→ Using '$NAME' (${DESC[$NAME]:-no email})"
 export CLAUDE_CONFIG_DIR="${CONFIG[$NAME]}"
 mkdir -p "$CLAUDE_CONFIG_DIR"
 
+# Keep the user's own terminal tab titles; don't let Claude Code overwrite them.
+export CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1
+
 # Share skills across accounts: every non-primary config dir borrows the
 # canonical skills folder from the *first* account listed (its config_dir/skills)
 # via symlink, so all sessions see the same skills. Skip if a skills entry

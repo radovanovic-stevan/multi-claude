@@ -2,7 +2,11 @@
 # claude-statusline - name each Claude Code session, so a wall of terminal
 # splits is readable at a glance.
 #
-#   ▌ zng-api ⎇ main · work · 5h 12% ↻4h36m · wk 9% ↻2d
+#   ▌ zng-api ⎇ main · work · 5h 12% ↻4h36m · wk 9% ↻2d                      ◢
+#
+# The gold ◢ in the bottom-right corner means this session's context is nearly
+# full - time to /compact. It shows from CLAUDE_STATUSLINE_COMPACT_AT percent
+# of the window used (80 by default) and only in the split it belongs to.
 #
 # No terminal will put a title on a split. Ghostty, for one, has the actions
 # for it - a split is a "surface" and `prompt_surface_title` renames it - but a
@@ -25,12 +29,16 @@
 #
 #   ! claude-statusline -l payments hotfix
 
+import fcntl
 import json
 import os
+import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
+import termios
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -50,6 +58,13 @@ RESET = "\033[0m"
 NAME = "\033[1;38;5;214m"    # bold amber - the one thing to spot across splits
 SUB = "\033[38;5;110m"
 BRANCH = "\033[38;5;108m"
+GOLD = "\033[1;38;5;220m"    # the corner wedge: this session is near a compact
+
+# Percent of the context window used before the wedge appears. 0 forces it on
+# (handy to see where it lands), 101 turns it off.
+COMPACT_AT = float(os.environ.get("CLAUDE_STATUSLINE_COMPACT_AT", "80"))
+WEDGE = "\u25e2"
+ANSI = re.compile(r"\033\[[0-9;]*m")
 
 
 # ---- the name --------------------------------------------------------------
@@ -86,6 +101,97 @@ def derived_name(cwd):
         return ("~" if cwd == home else os.path.basename(cwd.rstrip(os.sep)) or cwd), ""
     sub = os.path.relpath(cwd, root)
     return os.path.basename(root), "" if sub == "." else sub
+
+
+# ---- the corner wedge -------------------------------------------------------
+# Claude Code hands the status line its own context accounting, so "this one is
+# filling up" needs no transcript parsing. The status line is the bottom row of
+# the split, so padding the line out to the pane width puts the wedge in the
+# bottom-right corner of that split - and only that split.
+def session_tty(session_id):
+    """The tty of the split this session runs in, cached per session."""
+    cache = os.path.join(LABEL_DIR, f"{session_id}.tty") if session_id else None
+    if cache:
+        try:
+            with open(cache) as fh:
+                name = fh.read().strip()
+            if name and os.path.exists(name):
+                return name
+        except OSError:
+            pass
+    try:
+        out = subprocess.run(["ps", "-eo", "pid=,ppid=,tty="],
+                             capture_output=True, text=True, timeout=1).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    parents, ttys = {}, {}
+    for line in out.splitlines():
+        bits = line.split(None, 2)
+        if len(bits) < 2:
+            continue
+        pid, ppid = bits[0], bits[1]
+        parents[pid] = ppid
+        ttys[pid] = (bits[2].strip() if len(bits) > 2 else "")
+    # Claude Code's own process owns the pty; this one is piped to from it.
+    pid, name = str(os.getppid()), ""
+    for _ in range(12):
+        tty = ttys.get(pid, "")
+        if tty and tty != "??":
+            name = tty if tty.startswith("/") else f"/dev/{tty}"
+            break
+        pid = parents.get(pid, "")
+        if not pid or pid == "0" or pid == "1":
+            break
+    if name and cache:
+        try:
+            os.makedirs(LABEL_DIR, exist_ok=True)
+            with open(cache, "w") as fh:
+                fh.write(name)
+        except OSError:
+            pass
+    return name
+
+
+def pane_width(session_id):
+    """Columns of this split, 0 if they can't be had."""
+    for fd in (1, 2, 0):
+        try:
+            return struct.unpack("hhhh", fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\0" * 8))[1]
+        except OSError:
+            pass
+    name = session_tty(session_id)
+    if not name:
+        return 0
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOCTTY)
+    except OSError:
+        return 0
+    try:
+        return struct.unpack("hhhh", fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\0" * 8))[1]
+    except OSError:
+        return 0
+    finally:
+        os.close(fd)
+
+
+def needs_compacting(payload):
+    used = (payload.get("context_window") or {}).get("used_percentage")
+    if used is None:
+        return bool(payload.get("exceeds_200k_tokens"))
+    try:
+        return float(used) >= COMPACT_AT
+    except (TypeError, ValueError):
+        return False
+
+
+def with_wedge(line, session_id):
+    """Pad the line so the wedge sits in the last column, else just append it."""
+    mark = f"{GOLD}{WEDGE}{RESET}"
+    width = pane_width(session_id)
+    visible = len(ANSI.sub("", line))
+    if width and visible + 1 <= width:
+        return line + " " * (width - visible - 1) + mark
+    return f"{line} {mark}"
 
 
 # ---- the line --------------------------------------------------------------
@@ -126,7 +232,10 @@ def render():
     if suffix:
         parts.append(suffix)
 
-    print(f"{DIM} · {RESET}".join(parts))
+    line = f"{DIM} · {RESET}".join(parts)
+    if needs_compacting(payload):
+        line = with_wedge(line, payload.get("session_id", ""))
+    print(line)
 
 
 # ---- renaming --------------------------------------------------------------
